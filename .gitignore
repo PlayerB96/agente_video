@@ -1,0 +1,48 @@
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+
+# Node / Frontend
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+*.local
+
+# Entorno y base de datos
+.env
+.env.*
+!.env.example
+*.db
+*.sqlite
+*.sqlite3
+
+# Almacenamiento local de medios (conservar estructura de carpetas)
+storage/*
+!storage/downloads/
+!storage/transcripts/
+!storage/renders/
+!storage/tmp/
+storage/downloads/*
+!storage/downloads/.gitkeep
+storage/transcripts/*
+!storage/transcripts/.gitkeep
+storage/renders/*
+!storage/renders/.gitkeep
+storage/tmp/*
+!storage/tmp/.gitkeep
+
+# Sistema / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

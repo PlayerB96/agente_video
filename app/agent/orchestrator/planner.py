@@ -1,0 +1,96 @@
+"""Planificador del agente: GPT decide qué fragmentos cortar a partir de la transcripción."""
+
+import json
+from typing import Any
+
+from openai import AsyncOpenAI
+
+from app.agent.tools.base import ClipSpec, Sentence, ToolError
+from app.agent.tools.presets import DEFAULT_PLATFORM, PLATFORMS, PlatformProfile
+
+MAX_TRANSCRIPT_CHARS = 60_000
+MIN_CLIP_SEC = 3.0
+
+SYSTEM_PROMPT = (
+    "Eres un editor de video profesional para creadores de cursos y redes sociales. Recibes una "
+    "transcripción con marcas de tiempo en segundos, la plataforma destino y las instrucciones del "
+    "usuario. Devuelve SOLO un objeto JSON con la forma "
+    '{"clips": [{"title": string, "start": number, "end": number}]}. '
+    "Cada clip debe empezar y terminar en límites de oración de la transcripción, respetar el rango "
+    "de duración sugerido para la plataforma (sin superar la duración total del video) y tener un "
+    "título atractivo en el mismo idioma de la transcripción."
+)
+
+
+class OpenAIClipPlanner:
+    """Usa la API de OpenAI (JSON mode) para proponer clips a partir de la transcripción."""
+
+    def __init__(self, api_key: str, model: str, client: AsyncOpenAI | None = None) -> None:
+        self._model = model
+        if client is not None:
+            self._client: AsyncOpenAI | None = client
+        else:
+            self._client = AsyncOpenAI(api_key=api_key) if api_key else None
+
+    async def plan(
+        self,
+        sentences: list[Sentence],
+        instructions: str,
+        max_clips: int,
+        duration_sec: float,
+        platform: PlatformProfile | None = None,
+    ) -> list[ClipSpec]:
+        if self._client is None:
+            raise ToolError("Falta OPENAI_API_KEY en .env para planificar los clips")
+        if not sentences:
+            raise ToolError("La transcripción está vacía; no hay contenido para planificar")
+
+        profile = platform or PLATFORMS[DEFAULT_PLATFORM]
+        transcript = "\n".join(f"[{s.start:.2f}-{s.end:.2f}] {s.text}" for s in sentences)
+        user_prompt = (
+            f"Plataforma destino: {profile.label} ({profile.aspect_ratio}).\n"
+            f"Duración objetivo por clip: entre {profile.min_sec} y {profile.max_sec} segundos.\n"
+            f"Estilo de plataforma: {profile.style_hint}\n"
+            f"Duración total del video: {duration_sec:.2f} segundos.\n"
+            f"Máximo de clips: {max_clips}.\n"
+            f"Instrucciones: {instructions}\n\n"
+            f"Transcripción:\n{transcript[:MAX_TRANSCRIPT_CHARS]}"
+        )
+
+        try:
+            response = await self._client.chat.completions.create(
+                model=self._model,
+                messages=[
+                    {"role": "system", "content": SYSTEM_PROMPT},
+                    {"role": "user", "content": user_prompt},
+                ],
+                response_format={"type": "json_object"},
+                temperature=0.2,
+            )
+        except Exception as exc:
+            raise ToolError(f"OpenAI rechazó la solicitud: {exc}") from exc
+
+        content = response.choices[0].message.content or ""
+        return self._parse(content, max_clips, duration_sec)
+
+    @staticmethod
+    def _parse(content: str, max_clips: int, duration_sec: float) -> list[ClipSpec]:
+        try:
+            data: dict[str, Any] = json.loads(content)
+        except json.JSONDecodeError as exc:
+            raise ToolError("El agente no devolvió JSON válido") from exc
+
+        clips: list[ClipSpec] = []
+        for item in data.get("clips", [])[:max_clips]:
+            try:
+                start = max(0.0, float(item["start"]))
+                end = min(duration_sec, float(item["end"]))
+            except (KeyError, TypeError, ValueError):
+                continue
+            if end - start < MIN_CLIP_SEC:
+                continue
+            clips.append(ClipSpec(title=str(item.get("title") or "Clip")[:120], start=start, end=end))
+
+        if not clips:
+            raise ToolError("El agente no propuso clips válidos para estas instrucciones")
+        return clips
