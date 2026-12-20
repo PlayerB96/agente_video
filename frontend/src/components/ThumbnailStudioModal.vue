@@ -2,17 +2,20 @@
 import {
   Download,
   Image as ImageIcon,
-  Layers,
   Loader2,
-  Scissors,
   Sparkles,
   Trash2,
   Upload,
   Video,
-  X,
 } from '@lucide/vue'
 import { computed, ref, watch } from 'vue'
 import { ApiError, withAuthToken } from '@/services/api'
+import {
+  clearThumbnailDraft,
+  getThumbnailDraft,
+  saveThumbnailDraft,
+  type SubjectMode,
+} from '@/services/thumbnailDrafts'
 import {
   deleteRenderThumbnail,
   generateRenderThumbnail,
@@ -21,55 +24,50 @@ import {
 import type { IllustrationPosition, RenderItem, ThumbnailTemplate } from '@/types/flow'
 
 const props = defineProps<{
-  render: RenderItem | null
+  render: RenderItem
 }>()
 
 const emit = defineEmits<{
-  close: []
   updated: [render: RenderItem]
   deleted: [renderId: number]
 }>()
 
-interface TemplateOption {
-  key: ThumbnailTemplate
-  label: string
-  hint: string
-}
+const VERTICAL_PLATFORMS = new Set(['youtube_shorts', 'tiktok', 'instagram_reels'])
 
-const TEMPLATE_OPTIONS: TemplateOption[] = [
-  { key: 'split_highlight', label: 'Impacto dividido', hint: 'Titular a la izquierda + sujeto recortado a la derecha' },
-  { key: 'alert_banner', label: 'Alerta / Impacto', hint: 'Bloque rojo de alto contraste + espacio para ilustración' },
-  { key: 'clean_center', label: 'Foco central', hint: 'Sujeto recortado centrado con brillo de marca' },
-  { key: 'frame_classic', label: 'Fotograma clásico', hint: 'Fotograma completo del video con viñeta oscura' },
+const TEMPLATE_OPTIONS: { key: ThumbnailTemplate; label: string; hint: string }[] = [
+  { key: 'split_highlight', label: 'Cara', hint: 'Cara mirando a cámara, a pantalla completa, con texto grande.' },
+  { key: 'alert_banner', label: 'Anuncio', hint: 'Tu cara y las herramientas que nombras en el video.' },
+  { key: 'clean_center', label: 'Impacto', hint: 'Cara más pequeña, titular claro y un trozo del código.' },
+  { key: 'frame_classic', label: 'Gráfico', hint: 'Titular, tarjeta y tu cara mirando a cámara.' },
 ]
 
 const POSITION_OPTIONS: { key: IllustrationPosition; label: string }[] = [
-  { key: 'bottom_left', label: 'Abajo izquierda' },
-  { key: 'top_left', label: 'Arriba izquierda' },
-  { key: 'center_left', label: 'Centro izquierda' },
-  { key: 'top_right', label: 'Arriba derecha' },
-  { key: 'bottom_right', label: 'Abajo derecha' },
+  { key: 'bottom_left', label: 'Abajo izq.' },
+  { key: 'top_left', label: 'Arriba izq.' },
+  { key: 'center_left', label: 'Centro izq.' },
+  { key: 'top_right', label: 'Arriba der.' },
+  { key: 'bottom_right', label: 'Abajo der.' },
 ]
 
 const ACCENT_SWATCHES = ['#FACC15', '#EF4444', '#10B981', '#38BDF8', '#F97316']
 
 const template = ref<ThumbnailTemplate>('split_highlight')
 const headline = ref('')
-const subjectMode = ref<'frame' | 'upload'>('frame')
+const subjectMode = ref<SubjectMode>('frame')
 const timestampSec = ref(1.0)
-const videoDuration = ref(10.0)
 const removeBg = ref(true)
 const showLogo = ref(true)
+const useFrameBg = ref(false)
 const accentColor = ref('#FACC15')
 const illustrationPosition = ref<IllustrationPosition>('bottom_left')
 const illustrationScalePct = ref(24)
+const showExtras = ref(false)
 
 const subjectFile = ref<File | null>(null)
 const subjectPreviewUrl = ref<string | null>(null)
 const illustrationFile = ref<File | null>(null)
 const illustrationPreviewUrl = ref<string | null>(null)
 
-const previewVideoRef = ref<HTMLVideoElement | null>(null)
 const suggestions = ref<string[]>([])
 const isSuggesting = ref(false)
 const isGenerating = ref(false)
@@ -80,82 +78,123 @@ const currentThumbUrl = ref<string | null>(null)
 const isFrameClassic = computed(() => template.value === 'frame_classic')
 const canGenerate = computed(() => !isGenerating.value && headline.value.trim().length > 0)
 
-function clearLocalPreviews(): void {
-  if (subjectPreviewUrl.value) {
-    URL.revokeObjectURL(subjectPreviewUrl.value)
+const isShorts = computed(() => {
+  const item = props.render
+  if (item.platform && VERTICAL_PLATFORMS.has(item.platform)) return true
+  if (item.kind === 'long_form') return false
+  if (item.platform === 'youtube_landscape') return false
+  return item.kind === 'clip' && item.end_sec - item.start_sec <= 60
+})
+
+const thumbSizeLabel = computed(() =>
+  isShorts.value ? '1080×1920 · vista YouTube 2:3' : '1280×720',
+)
+const mediaAspectClass = computed(() => (isShorts.value ? 'aspect-[2/3]' : 'aspect-video'))
+const mediaFitClass = computed(() => (isShorts.value ? 'object-cover object-center' : 'object-contain'))
+
+function persistDraft(): void {
+  saveThumbnailDraft(props.render.id, {
+    subjectFile: subjectFile.value,
+    illustrationFile: illustrationFile.value,
+    subjectMode: subjectMode.value,
+  })
+}
+
+function setSubjectFile(file: File | null): void {
+  if (subjectPreviewUrl.value) URL.revokeObjectURL(subjectPreviewUrl.value)
+  subjectFile.value = file
+  subjectPreviewUrl.value = file ? URL.createObjectURL(file) : null
+  persistDraft()
+}
+
+function setIllustrationFile(file: File | null): void {
+  if (illustrationPreviewUrl.value) URL.revokeObjectURL(illustrationPreviewUrl.value)
+  illustrationFile.value = file
+  illustrationPreviewUrl.value = file ? URL.createObjectURL(file) : null
+  showExtras.value = Boolean(file) || showExtras.value
+  persistDraft()
+}
+
+function applyDraft(renderId: number): void {
+  if (subjectPreviewUrl.value) URL.revokeObjectURL(subjectPreviewUrl.value)
+  if (illustrationPreviewUrl.value) URL.revokeObjectURL(illustrationPreviewUrl.value)
+
+  const draft = getThumbnailDraft(renderId)
+  if (!draft) {
+    subjectMode.value = 'frame'
+    subjectFile.value = null
     subjectPreviewUrl.value = null
-  }
-  if (illustrationPreviewUrl.value) {
-    URL.revokeObjectURL(illustrationPreviewUrl.value)
+    illustrationFile.value = null
     illustrationPreviewUrl.value = null
+    showExtras.value = false
+    return
   }
+
+  subjectMode.value = draft.subjectMode
+  subjectFile.value = draft.subjectFile
+  subjectPreviewUrl.value = draft.subjectFile ? URL.createObjectURL(draft.subjectFile) : null
+  illustrationFile.value = draft.illustrationFile
+  illustrationPreviewUrl.value = draft.illustrationFile
+    ? URL.createObjectURL(draft.illustrationFile)
+    : null
+  showExtras.value = Boolean(draft.illustrationFile)
 }
 
 watch(
   () => props.render,
-  (item) => {
-    clearLocalPreviews()
-    subjectFile.value = null
-    illustrationFile.value = null
-    suggestions.value = []
+  (item, prev) => {
+    const sameRender = Boolean(prev && item.id === prev.id)
     errorMessage.value = null
-    if (!item) return
+    currentThumbUrl.value = item.thumbnail_url
+
+    // El listado se refresca solo; no hay que pisar la plantilla que el usuario acaba de elegir.
+    if (sameRender) return
 
     const duration = Math.max(1, item.end_sec - item.start_sec)
-    videoDuration.value = Math.round(duration * 10) / 10
-    currentThumbUrl.value = item.thumbnail_url
 
     const cfg = item.thumbnail_config
     template.value = cfg?.template ?? 'split_highlight'
-    headline.value = cfg?.headline ?? item.title.toUpperCase().slice(0, 48)
-    timestampSec.value = Math.min(videoDuration.value, cfg?.timestamp_sec ?? Math.min(2, duration / 2))
+    headline.value = cfg?.headline ?? shortHeadline(item.title)
+    timestampSec.value = Math.min(duration, cfg?.timestamp_sec ?? Math.min(2, duration / 2))
     removeBg.value = cfg?.remove_bg ?? true
     showLogo.value = cfg?.show_logo ?? true
     illustrationPosition.value = cfg?.illustration_position ?? 'bottom_left'
     illustrationScalePct.value = cfg?.illustration_scale_pct ?? 24
     accentColor.value = cfg?.accent_color ?? (template.value === 'alert_banner' ? '#EF4444' : '#FACC15')
-    subjectMode.value = 'frame'
+
+    suggestions.value = []
+    applyDraft(item.id)
+    useFrameBg.value = cfg?.use_frame_bg ?? (subjectMode.value === 'upload')
   },
   { immediate: true },
 )
 
-function handleVideoMetadata(): void {
-  const el = previewVideoRef.value
-  if (!el || !Number.isFinite(el.duration) || el.duration <= 0) return
-  videoDuration.value = Math.max(0.5, Math.round(el.duration * 10) / 10)
-  if (timestampSec.value > videoDuration.value) {
-    timestampSec.value = Math.max(0, Math.round((videoDuration.value / 2) * 10) / 10)
+watch(subjectMode, (mode, prev) => {
+  // Con foto/logo propio: fondo del short y sin rembg (deforma logos/iconos).
+  if (mode === 'upload' && prev === 'frame') {
+    useFrameBg.value = true
+    removeBg.value = false
   }
-  el.currentTime = timestampSec.value
-}
-
-function seekVideoFrame(): void {
-  const el = previewVideoRef.value
-  if (el) {
-    el.currentTime = timestampSec.value
-  }
-}
+  persistDraft()
+})
 
 function handleSubjectFileChange(event: Event): void {
   const input = event.target as HTMLInputElement
-  const file = input.files?.[0] ?? null
-  if (subjectPreviewUrl.value) URL.revokeObjectURL(subjectPreviewUrl.value)
-  subjectFile.value = file
-  subjectPreviewUrl.value = file ? URL.createObjectURL(file) : null
+  setSubjectFile(input.files?.[0] ?? null)
 }
 
 function handleIllustrationFileChange(event: Event): void {
   const input = event.target as HTMLInputElement
-  const file = input.files?.[0] ?? null
-  if (illustrationPreviewUrl.value) URL.revokeObjectURL(illustrationPreviewUrl.value)
-  illustrationFile.value = file
-  illustrationPreviewUrl.value = file ? URL.createObjectURL(file) : null
+  setIllustrationFile(input.files?.[0] ?? null)
 }
 
 function clearIllustration(): void {
-  if (illustrationPreviewUrl.value) URL.revokeObjectURL(illustrationPreviewUrl.value)
-  illustrationFile.value = null
-  illustrationPreviewUrl.value = null
+  setIllustrationFile(null)
+}
+
+function shortHeadline(title: string): string {
+  const words = title.replace(/[¿?¡!]/g, ' ').trim().split(/\s+/).filter(Boolean)
+  return words.slice(0, 6).join(' ').toUpperCase()
 }
 
 function selectTemplate(key: ThumbnailTemplate): void {
@@ -168,23 +207,23 @@ function selectTemplate(key: ThumbnailTemplate): void {
 }
 
 async function requestSuggestions(): Promise<void> {
-  if (!props.render || isSuggesting.value) return
+  if (isSuggesting.value) return
   isSuggesting.value = true
   errorMessage.value = null
   try {
     const res = await suggestRenderThumbnailTexts(props.render.id)
     suggestions.value = res.suggestions
   } catch (error) {
-    errorMessage.value = error instanceof ApiError ? error.message : 'No se pudieron sugerir titulares con IA'
+    errorMessage.value = error instanceof ApiError ? error.message : 'No se pudieron sugerir titulares'
   } finally {
     isSuggesting.value = false
   }
 }
 
 async function handleGenerate(): Promise<void> {
-  if (!props.render || !canGenerate.value) return
+  if (!canGenerate.value) return
   if (subjectMode.value === 'upload' && !subjectFile.value) {
-    errorMessage.value = 'Selecciona una foto propia o cambia a "Fotograma del video"'
+    errorMessage.value = 'Selecciona una foto o cambia a fotograma del video'
     return
   }
   isGenerating.value = true
@@ -195,8 +234,9 @@ async function handleGenerate(): Promise<void> {
       template: template.value,
       headline: headline.value.trim(),
       timestampSec: timestampSec.value,
-      removeBg: removeBg.value,
+      removeBg: subjectMode.value === 'upload' ? false : removeBg.value,
       showLogo: showLogo.value,
+      useFrameBg: useFrameBg.value,
       illustrationPosition: illustrationPosition.value,
       illustrationScalePct: illustrationScalePct.value,
       accentColor: accentColor.value,
@@ -204,6 +244,7 @@ async function handleGenerate(): Promise<void> {
       illustrationImage: illustrationFile.value,
     })
     currentThumbUrl.value = updated.thumbnail_url
+    persistDraft()
     emit('updated', updated)
   } catch (error) {
     errorMessage.value = error instanceof ApiError ? error.message : 'No se pudo generar la miniatura'
@@ -213,7 +254,7 @@ async function handleGenerate(): Promise<void> {
 }
 
 async function handleDelete(): Promise<void> {
-  if (!props.render || isDeleting.value) return
+  if (isDeleting.value) return
   isDeleting.value = true
   errorMessage.value = null
   try {
@@ -236,231 +277,206 @@ function downloadHref(url: string): string {
   if (!url.startsWith('/')) return url
   return withAuthToken(`${url}${url.includes('?') ? '&' : '?'}download=1`)
 }
+
+defineExpose({ clearDraft: () => clearThumbnailDraft(props.render.id) })
 </script>
 
 <template>
-  <Teleport to="body">
-    <div
-      v-if="render"
-      class="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-3 backdrop-blur-xs md:p-6"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="thumb-studio-title"
-      @click.self="emit('close')"
-    >
-      <div
-        class="flex max-h-[92vh] w-full max-w-6xl flex-col overflow-hidden rounded-2xl border border-zinc-800 bg-zinc-950 shadow-2xl"
-      >
-        <div class="flex items-center justify-between gap-3 border-b border-zinc-800 px-5 py-3.5">
-          <div class="min-w-0">
-            <div class="flex items-center gap-2">
-              <ImageIcon class="h-4 w-4 text-emerald-400" />
-              <h3 id="thumb-studio-title" class="truncate text-sm font-semibold text-zinc-100">
-                Estudio de miniatura · {{ render.title }}
-              </h3>
-              <span
-                v-if="render.kind === 'long_form'"
-                class="rounded border border-violet-500/40 bg-violet-950/50 px-1.5 py-0.5 text-[10px] font-semibold uppercase text-violet-300"
-              >
-                Video largo
-              </span>
-            </div>
-            <p class="text-[11px] text-zinc-400">
-              Miniatura 1280×720 asociada al render #{{ render.id }}. Usa <code class="text-amber-300">*palabra*</code>
-              para resaltar bloques.
-            </p>
+  <div class="space-y-3">
+    <p class="text-[11px] text-zinc-500">
+      {{ thumbSizeLabel }} · usa <code class="text-amber-300">*palabra*</code> para resaltar
+    </p>
+
+    <div class="grid grid-cols-1 gap-4 lg:grid-cols-12 lg:gap-5">
+      <div class="space-y-3 lg:col-span-7">
+        <div class="space-y-1.5">
+          <span class="text-[11px] font-medium text-zinc-400">Plantilla</span>
+          <div class="flex flex-wrap gap-1.5">
+            <button
+              v-for="item in TEMPLATE_OPTIONS"
+              :key="item.key"
+              type="button"
+              class="rounded-md border px-3 py-1.5 text-xs font-medium transition-colors"
+              :class="
+                template === item.key
+                  ? 'border-emerald-500/70 bg-emerald-500/15 text-emerald-200'
+                  : 'border-zinc-800 bg-zinc-900 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200'
+              "
+              @click="selectTemplate(item.key)"
+            >
+              {{ item.label }}
+            </button>
           </div>
-          <button
-            type="button"
-            class="rounded-md p-1.5 text-zinc-400 hover:bg-zinc-900 hover:text-zinc-100"
-            aria-label="Cerrar estudio"
-            @click="emit('close')"
-          >
-            <X class="h-4 w-4" />
-          </button>
+          <p class="text-[11px] text-zinc-500">
+            {{ TEMPLATE_OPTIONS.find((item) => item.key === template)?.hint }}
+          </p>
         </div>
 
-        <div class="grid flex-1 grid-cols-1 gap-5 overflow-y-auto p-5 lg:grid-cols-12">
-          <!-- Controles -->
-          <div class="space-y-4 lg:col-span-6">
-            <div class="space-y-1.5">
-              <span class="text-[11px] font-medium uppercase tracking-wider text-zinc-400">1. Plantilla</span>
-              <div class="grid grid-cols-2 gap-2">
-                <button
-                  v-for="item in TEMPLATE_OPTIONS"
-                  :key="item.key"
-                  type="button"
-                  class="rounded-lg border p-2.5 text-left transition-colors"
-                  :class="
-                    template === item.key
-                      ? 'border-emerald-500/70 bg-emerald-500/10 text-zinc-100'
-                      : 'border-zinc-800 bg-zinc-900/60 text-zinc-300 hover:border-zinc-700'
-                  "
-                  @click="selectTemplate(item.key)"
-                >
-                  <p class="text-xs font-semibold">{{ item.label }}</p>
-                  <p class="mt-0.5 text-[10px] leading-snug text-zinc-400">{{ item.hint }}</p>
-                </button>
-              </div>
-            </div>
+        <div class="space-y-1.5">
+          <div class="flex items-center justify-between gap-2">
+            <span class="text-[11px] font-medium text-zinc-400">Titular</span>
+            <button
+              type="button"
+              class="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-400 hover:text-emerald-300 disabled:opacity-40"
+              :disabled="isSuggesting"
+              @click="requestSuggestions"
+            >
+              <Loader2 v-if="isSuggesting" class="h-3 w-3 animate-spin" />
+              <Sparkles v-else class="h-3 w-3" />
+              Sugerir
+            </button>
+          </div>
+          <input
+            v-model="headline"
+            type="text"
+            maxlength="90"
+            placeholder="Ej. LO *PRIMERO* QUE MIRO"
+            class="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-sm text-zinc-100 placeholder:text-zinc-600 focus:border-emerald-500/60 focus:outline-none"
+          />
+          <div v-if="suggestions.length > 0" class="flex flex-wrap gap-1.5">
+            <button
+              v-for="item in suggestions"
+              :key="item"
+              type="button"
+              class="rounded-md border border-zinc-800 bg-zinc-900 px-2 py-1 text-[11px] text-zinc-300 hover:border-emerald-500/50 hover:text-emerald-300"
+              @click="headline = item"
+            >
+              {{ item }}
+            </button>
+          </div>
+        </div>
 
-            <div class="space-y-1.5">
-              <div class="flex items-center justify-between gap-2">
-                <span class="text-[11px] font-medium uppercase tracking-wider text-zinc-400">2. Titular</span>
-                <button
-                  type="button"
-                  class="inline-flex items-center gap-1 rounded-md border border-emerald-500/30 bg-emerald-950/40 px-2 py-1 text-[11px] font-medium text-emerald-300 hover:bg-emerald-950/70 disabled:opacity-40"
-                  :disabled="isSuggesting"
-                  @click="requestSuggestions"
-                >
-                  <Loader2 v-if="isSuggesting" class="h-3 w-3 animate-spin" />
-                  <Sparkles v-else class="h-3 w-3" />
-                  <span>Sugerir con IA</span>
-                </button>
-              </div>
-              <input
-                v-model="headline"
-                type="text"
-                maxlength="90"
-                placeholder="Ej. LO *PRIMERO* QUE MIRO"
-                class="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-sm text-zinc-100 placeholder:text-zinc-600 focus:border-emerald-500/60 focus:outline-none"
-              />
-              <div v-if="suggestions.length > 0" class="flex flex-wrap gap-1.5 pt-1">
-                <button
-                  v-for="item in suggestions"
-                  :key="item"
-                  type="button"
-                  class="rounded-full border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-[11px] text-zinc-200 hover:border-emerald-500/60 hover:text-emerald-300"
-                  @click="headline = item"
-                >
-                  {{ item }}
-                </button>
-              </div>
-            </div>
-
-            <div class="space-y-2 rounded-xl border border-zinc-800 bg-zinc-900/40 p-3">
-              <div class="flex items-center justify-between gap-2">
-                <span class="text-[11px] font-medium uppercase tracking-wider text-zinc-400">
-                  3. Persona / imagen principal
-                </span>
-                <div class="inline-flex rounded-md border border-zinc-800 bg-zinc-950 p-0.5 text-[11px]">
-                  <button
-                    type="button"
-                    class="inline-flex items-center gap-1 rounded px-2 py-1"
-                    :class="subjectMode === 'frame' ? 'bg-emerald-500/20 text-emerald-300' : 'text-zinc-400'"
-                    @click="subjectMode = 'frame'"
-                  >
-                    <Video class="h-3 w-3" />
-                    Fotograma
-                  </button>
-                  <button
-                    type="button"
-                    class="inline-flex items-center gap-1 rounded px-2 py-1"
-                    :class="subjectMode === 'upload' ? 'bg-emerald-500/20 text-emerald-300' : 'text-zinc-400'"
-                    @click="subjectMode = 'upload'"
-                  >
-                    <Upload class="h-3 w-3" />
-                    Foto propia
-                  </button>
-                </div>
-              </div>
-
-              <div v-if="subjectMode === 'frame'" class="space-y-2">
-                <video
-                  ref="previewVideoRef"
-                  class="aspect-video w-full rounded-lg border border-zinc-800 bg-black object-contain"
-                  muted
-                  playsinline
-                  preload="metadata"
-                  :src="mediaUrl(render.url)"
-                  @loadedmetadata="handleVideoMetadata"
-                />
-                <div class="flex items-center gap-3">
-                  <input
-                    v-model.number="timestampSec"
-                    type="range"
-                    min="0"
-                    :max="videoDuration"
-                    step="0.2"
-                    class="flex-1 accent-emerald-500"
-                    @input="seekVideoFrame"
-                  />
-                  <span class="w-16 text-right font-mono text-xs text-zinc-300">{{ timestampSec.toFixed(1) }}s</span>
-                </div>
-              </div>
-
-              <div v-else class="space-y-2">
-                <label
-                  class="flex cursor-pointer items-center justify-between gap-2 rounded-lg border border-dashed border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-300 hover:border-emerald-500/60"
-                >
-                  <span class="truncate">{{ subjectFile ? subjectFile.name : 'Subir foto (PNG, JPG o WebP)...' }}</span>
-                  <span class="rounded bg-zinc-900 px-2 py-0.5 text-[11px] text-zinc-400">Examinar</span>
-                  <input
-                    type="file"
-                    accept="image/png,image/jpeg,image/webp"
-                    class="sr-only"
-                    @change="handleSubjectFileChange"
-                  />
-                </label>
-                <img
-                  v-if="subjectPreviewUrl"
-                  :src="subjectPreviewUrl"
-                  alt="Vista previa sujeto"
-                  class="h-28 w-full rounded-lg border border-zinc-800 bg-zinc-950 object-contain"
-                />
-              </div>
-
-              <div class="grid grid-cols-1 gap-2 pt-1 sm:grid-cols-2">
-                <label
-                  class="flex cursor-pointer items-center justify-between rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-xs text-zinc-200"
-                  :class="isFrameClassic ? 'opacity-40' : ''"
-                >
-                  <span class="flex items-center gap-1.5">
-                    <Scissors class="h-3.5 w-3.5 text-emerald-400" />
-                    Recortar fondo (Nivel 2)
-                  </span>
-                  <input
-                    v-model="removeBg"
-                    type="checkbox"
-                    class="h-4 w-4 accent-emerald-500"
-                    :disabled="isFrameClassic"
-                  />
-                </label>
-
-                <label
-                  class="flex cursor-pointer items-center justify-between rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-xs text-zinc-200"
-                >
-                  <span class="flex items-center gap-1.5">
-                    <Layers class="h-3.5 w-3.5 text-emerald-400" />
-                    Logo de marca
-                  </span>
-                  <input v-model="showLogo" type="checkbox" class="h-4 w-4 accent-emerald-500" />
-                </label>
-              </div>
-            </div>
-
-            <div class="space-y-2 rounded-xl border border-zinc-800 bg-zinc-900/40 p-3">
-              <div class="flex items-center justify-between">
-                <span class="text-[11px] font-medium uppercase tracking-wider text-zinc-400">
-                  4. Ilustración / icono opcional y color de resalte
-                </span>
-                <button
-                  v-if="illustrationFile"
-                  type="button"
-                  class="text-[11px] text-rose-400 hover:underline"
-                  @click="clearIllustration"
-                >
-                  Quitar ilustración
-                </button>
-              </div>
-
-              <label
-                class="flex cursor-pointer items-center justify-between gap-2 rounded-lg border border-dashed border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-300 hover:border-emerald-500/60"
+        <div class="space-y-2">
+          <div class="flex items-center justify-between gap-2">
+            <span class="text-[11px] font-medium text-zinc-400">Imagen</span>
+            <div class="inline-flex rounded-md border border-zinc-800 bg-zinc-950 p-0.5 text-[11px]">
+              <button
+                type="button"
+                class="inline-flex items-center gap-1 rounded px-2 py-1"
+                :class="subjectMode === 'frame' ? 'bg-emerald-500/20 text-emerald-300' : 'text-zinc-500'"
+                @click="subjectMode = 'frame'"
               >
-                <span class="truncate">
-                  {{ illustrationFile ? illustrationFile.name : 'Subir ilustración o icono (PNG con fondo transparente)...' }}
-                </span>
-                <span class="rounded bg-zinc-900 px-2 py-0.5 text-[11px] text-zinc-400">Examinar</span>
+                <Video class="h-3 w-3" />
+                Video
+              </button>
+              <button
+                type="button"
+                class="inline-flex items-center gap-1 rounded px-2 py-1"
+                :class="subjectMode === 'upload' ? 'bg-emerald-500/20 text-emerald-300' : 'text-zinc-500'"
+                @click="subjectMode = 'upload'"
+              >
+                <Upload class="h-3 w-3" />
+                Foto
+              </button>
+            </div>
+          </div>
+
+          <div v-if="subjectMode === 'upload'" class="space-y-2">
+            <label
+              class="flex cursor-pointer items-center justify-between gap-2 rounded-lg border border-dashed px-3 py-2 text-xs hover:border-emerald-500/50"
+              :class="
+                subjectFile
+                  ? 'border-emerald-500/40 bg-emerald-950/20 text-emerald-200'
+                  : 'border-zinc-700 bg-zinc-900/50 text-zinc-300'
+              "
+            >
+              <span class="truncate">{{ subjectFile ? subjectFile.name : 'Elegir foto…' }}</span>
+              <span class="text-[11px] text-zinc-500">{{ subjectFile ? 'Cambiar' : 'Subir' }}</span>
+              <input
+                type="file"
+                accept="image/png,image/jpeg,image/webp"
+                class="sr-only"
+                @change="handleSubjectFileChange"
+              />
+            </label>
+            <img
+              v-if="subjectPreviewUrl"
+              :src="subjectPreviewUrl"
+              alt="Vista previa de la foto que irá en la miniatura"
+              class="rounded-lg border border-zinc-800 bg-zinc-100 object-contain"
+              :class="isShorts ? 'mx-auto h-28 w-auto' : 'h-20 w-full'"
+            />
+            <p v-else class="text-[11px] text-amber-400/90">
+              Sube una foto y pulsa Generar. Se guarda en este navegador al cerrar el modal (no en R2).
+            </p>
+          </div>
+          <p v-else class="text-[11px] text-zinc-500">
+            Se elige el fotograma más nítido donde sales en el video y se recorta tu cara.
+          </p>
+        </div>
+
+        <label
+          class="flex cursor-pointer items-center justify-between gap-3 rounded-lg border px-3 py-2.5 transition-colors"
+          :class="
+            useFrameBg
+              ? 'border-emerald-500/50 bg-emerald-950/25'
+              : 'border-zinc-800 bg-zinc-900/50 hover:border-zinc-700'
+          "
+        >
+          <div class="min-w-0">
+            <p class="text-xs font-medium text-zinc-100">Fotograma de fondo</p>
+            <p class="text-[10px] leading-snug text-zinc-500">
+              Pon una escena de tu Short detrás del logo/foto.
+            </p>
+          </div>
+          <input v-model="useFrameBg" type="checkbox" class="h-4 w-4 shrink-0 accent-emerald-500" />
+        </label>
+
+        <div class="flex flex-wrap items-center gap-x-4 gap-y-2">
+          <label
+            class="inline-flex items-center gap-2 text-xs text-zinc-300"
+            :class="isFrameClassic || subjectMode === 'upload' ? 'opacity-40' : ''"
+            title="Solo para fotos de persona. En logos/iconos deforma la imagen."
+          >
+            <input
+              v-model="removeBg"
+              type="checkbox"
+              class="h-3.5 w-3.5 accent-emerald-500"
+              :disabled="isFrameClassic || subjectMode === 'upload'"
+            />
+            Quitar fondo
+            <span class="text-[10px] text-zinc-500">(solo persona)</span>
+          </label>
+          <label class="inline-flex items-center gap-2 text-xs text-zinc-300">
+            <input v-model="showLogo" type="checkbox" class="h-3.5 w-3.5 accent-emerald-500" />
+            Mostrar logo
+          </label>
+          <div class="inline-flex items-center gap-1.5">
+            <span class="text-[11px] text-zinc-500">Color</span>
+            <button
+              v-for="color in ACCENT_SWATCHES"
+              :key="color"
+              type="button"
+              class="h-4 w-4 rounded-full border"
+              :class="accentColor === color ? 'border-white' : 'border-zinc-700'"
+              :style="{ backgroundColor: color }"
+              :aria-label="`Color ${color}`"
+              @click="accentColor = color"
+            />
+            <input
+              v-model="accentColor"
+              type="color"
+              class="h-5 w-6 cursor-pointer rounded border border-zinc-700 bg-transparent"
+            />
+          </div>
+        </div>
+
+        <div class="border-t border-zinc-900 pt-2">
+          <button
+            type="button"
+            class="text-[11px] font-medium text-zinc-500 hover:text-zinc-300"
+            @click="showExtras = !showExtras"
+          >
+            {{ showExtras ? 'Ocultar extras' : 'Añadir icono (opcional)' }}
+          </button>
+
+          <div v-if="showExtras" class="mt-2 space-y-2">
+            <div class="flex items-center gap-2">
+              <label
+                class="flex min-w-0 flex-1 cursor-pointer items-center justify-between gap-2 rounded-lg border border-dashed border-zinc-700 bg-zinc-900/40 px-3 py-2 text-xs text-zinc-300 hover:border-emerald-500/50"
+              >
+                <span class="truncate">{{ illustrationFile ? illustrationFile.name : 'PNG transparente…' }}</span>
+                <span class="shrink-0 text-[11px] text-zinc-500">Subir</span>
                 <input
                   type="file"
                   accept="image/png,image/jpeg,image/webp"
@@ -468,140 +484,114 @@ function downloadHref(url: string): string {
                   @change="handleIllustrationFileChange"
                 />
               </label>
-
-              <div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                <label class="space-y-1">
-                  <span class="text-[10px] uppercase tracking-wider text-zinc-500">Posición ilustración</span>
-                  <select
-                    v-model="illustrationPosition"
-                    class="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-200"
-                  >
-                    <option v-for="pos in POSITION_OPTIONS" :key="pos.key" :value="pos.key">{{ pos.label }}</option>
-                  </select>
-                </label>
-                <label class="space-y-1">
-                  <span class="text-[10px] uppercase tracking-wider text-zinc-500">
-                    Tamaño ilustración ({{ illustrationScalePct }}%)
-                  </span>
-                  <input
-                    v-model.number="illustrationScalePct"
-                    type="range"
-                    min="10"
-                    max="48"
-                    step="2"
-                    class="mt-2 w-full accent-emerald-500"
-                  />
-                </label>
-              </div>
-
-              <div class="flex flex-wrap items-center gap-2 pt-1">
-                <span class="text-[10px] uppercase tracking-wider text-zinc-500">Color de resalte:</span>
-                <button
-                  v-for="color in ACCENT_SWATCHES"
-                  :key="color"
-                  type="button"
-                  class="h-5 w-5 rounded-full border-2"
-                  :class="accentColor === color ? 'border-white scale-110' : 'border-zinc-700'"
-                  :style="{ backgroundColor: color }"
-                  :aria-label="`Usar color ${color}`"
-                  @click="accentColor = color"
-                />
-                <input
-                  v-model="accentColor"
-                  type="color"
-                  class="h-6 w-8 cursor-pointer rounded border border-zinc-700 bg-transparent"
-                />
-              </div>
-            </div>
-          </div>
-
-          <!-- Resultado / Vista previa -->
-          <div class="flex flex-col justify-between gap-4 lg:col-span-6">
-            <div class="space-y-2.5">
-              <div class="flex items-center justify-between">
-                <span class="text-[11px] font-medium uppercase tracking-wider text-zinc-400">
-                  Vista previa final (1280×720)
-                </span>
-                <span v-if="isGenerating" class="text-[11px] text-emerald-400">
-                  Recortando sujeto y componiendo...
-                </span>
-              </div>
-
-              <div
-                class="relative flex aspect-video w-full items-center justify-center overflow-hidden rounded-xl border border-zinc-800 bg-zinc-900"
-              >
-                <img
-                  v-if="currentThumbUrl"
-                  :src="mediaUrl(currentThumbUrl)"
-                  :alt="`Miniatura de ${render.title}`"
-                  class="h-full w-full object-contain"
-                />
-                <div v-else class="space-y-2 p-6 text-center text-xs text-zinc-500">
-                  <ImageIcon class="mx-auto h-7 w-7 text-zinc-600" />
-                  <p>Aún no has generado la miniatura para este video.</p>
-                  <p class="text-[11px] text-zinc-600">
-                    Ajusta la plantilla, el titular y el fotograma, y pulsa «Generar miniatura».
-                  </p>
-                </div>
-
-                <div
-                  v-if="isGenerating"
-                  class="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-black/65 backdrop-blur-xs"
-                >
-                  <Loader2 class="h-6 w-6 animate-spin text-emerald-400" />
-                  <span class="text-xs font-medium text-zinc-200">Procesando miniatura...</span>
-                </div>
-              </div>
-
-              <p
-                v-if="errorMessage"
-                class="rounded-lg border border-rose-500/30 bg-rose-950/30 p-2.5 text-xs text-rose-200"
-              >
-                {{ errorMessage }}
-              </p>
-            </div>
-
-            <div class="flex flex-wrap items-center justify-between gap-2 border-t border-zinc-800 pt-4">
-              <div class="flex items-center gap-2">
-                <a
-                  v-if="currentThumbUrl"
-                  :href="downloadHref(currentThumbUrl)"
-                  :download="`miniatura-${render.id}.png`"
-                  :target="currentThumbUrl.startsWith('/') ? undefined : '_blank'"
-                  :rel="currentThumbUrl.startsWith('/') ? undefined : 'noopener'"
-                  class="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs font-medium text-zinc-100 hover:bg-zinc-800"
-                >
-                  <Download class="h-3.5 w-3.5" />
-                  Descargar PNG
-                </a>
-
-                <button
-                  v-if="currentThumbUrl"
-                  type="button"
-                  class="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/30 bg-rose-950/30 px-3 py-2 text-xs font-medium text-rose-300 hover:bg-rose-950/60 disabled:opacity-40"
-                  :disabled="isDeleting || isGenerating"
-                  @click="handleDelete"
-                >
-                  <Loader2 v-if="isDeleting" class="h-3.5 w-3.5 animate-spin" />
-                  <Trash2 v-else class="h-3.5 w-3.5" />
-                  Eliminar miniatura
-                </button>
-              </div>
-
               <button
+                v-if="illustrationFile"
                 type="button"
-                class="inline-flex items-center gap-2 rounded-lg bg-emerald-500 px-4 py-2 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-40"
-                :disabled="!canGenerate"
-                @click="handleGenerate"
+                class="text-[11px] text-rose-400 hover:underline"
+                @click="clearIllustration"
               >
-                <Loader2 v-if="isGenerating" class="h-4 w-4 animate-spin" />
-                <Sparkles v-else class="h-4 w-4" />
-                <span>{{ currentThumbUrl ? 'Regenerar miniatura' : 'Generar miniatura' }}</span>
+                Quitar
               </button>
+            </div>
+            <div v-if="illustrationFile" class="flex flex-wrap items-center gap-3">
+              <select
+                v-model="illustrationPosition"
+                class="rounded-md border border-zinc-800 bg-zinc-900 px-2 py-1.5 text-[11px] text-zinc-300"
+              >
+                <option v-for="pos in POSITION_OPTIONS" :key="pos.key" :value="pos.key">
+                  {{ pos.label }}
+                </option>
+              </select>
+              <label class="inline-flex items-center gap-2 text-[11px] text-zinc-500">
+                Tamaño
+                <input
+                  v-model.number="illustrationScalePct"
+                  type="range"
+                  min="10"
+                  max="48"
+                  step="2"
+                  class="w-24 accent-emerald-500"
+                />
+                {{ illustrationScalePct }}%
+              </label>
             </div>
           </div>
         </div>
       </div>
+
+      <div class="flex flex-col gap-3 lg:col-span-5">
+        <div class="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            class="inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-emerald-500 px-3 py-2 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-40 sm:flex-none"
+            :disabled="!canGenerate"
+            @click="handleGenerate"
+          >
+            <Loader2 v-if="isGenerating" class="h-3.5 w-3.5 animate-spin" />
+            <Sparkles v-else class="h-3.5 w-3.5" />
+            {{ currentThumbUrl ? 'Regenerar' : 'Generar' }}
+          </button>
+          <a
+            v-if="currentThumbUrl"
+            :href="downloadHref(currentThumbUrl)"
+            :download="`miniatura-${render.id}.png`"
+            :target="currentThumbUrl.startsWith('/') ? undefined : '_blank'"
+            :rel="currentThumbUrl.startsWith('/') ? undefined : 'noopener'"
+            class="inline-flex items-center gap-1 rounded-lg border border-zinc-700 px-2.5 py-2 text-xs text-zinc-200 hover:bg-zinc-900"
+            title="Descargar PNG"
+          >
+            <Download class="h-3.5 w-3.5" />
+            PNG
+          </a>
+          <button
+            v-if="currentThumbUrl"
+            type="button"
+            class="inline-flex items-center gap-1 rounded-lg border border-rose-500/30 px-2.5 py-2 text-xs text-rose-300 hover:bg-rose-950/40 disabled:opacity-40"
+            :disabled="isDeleting || isGenerating"
+            title="Eliminar miniatura"
+            @click="handleDelete"
+          >
+            <Loader2 v-if="isDeleting" class="h-3.5 w-3.5 animate-spin" />
+            <Trash2 v-else class="h-3.5 w-3.5" />
+          </button>
+        </div>
+
+        <div :class="isShorts ? 'mx-auto w-full max-w-[240px]' : 'w-full'">
+          <div
+            class="relative flex w-full items-center justify-center overflow-hidden rounded-xl border border-zinc-800 bg-zinc-900"
+            :class="mediaAspectClass"
+          >
+            <img
+              v-if="currentThumbUrl"
+              :src="mediaUrl(currentThumbUrl)"
+              :alt="`Miniatura de ${render.title}`"
+              class="h-full w-full"
+              :class="mediaFitClass"
+            />
+            <div v-else class="space-y-1 p-5 text-center text-xs text-zinc-500">
+              <ImageIcon class="mx-auto h-6 w-6 text-zinc-600" />
+              <p>Sin miniatura aún</p>
+            </div>
+            <div
+              v-if="isGenerating"
+              class="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-black/65"
+            >
+              <Loader2 class="h-5 w-5 animate-spin text-emerald-400" />
+              <span class="text-[11px] text-zinc-200">Buscando tu cara en el video…</span>
+            </div>
+          </div>
+          <p v-if="isShorts" class="mt-2 text-center text-[10px] leading-snug text-zinc-500">
+            Así se ve en el canal de YouTube. El PNG se guarda en 9:16 y YouTube recorta arriba y abajo.
+          </p>
+        </div>
+
+        <p
+          v-if="errorMessage"
+          class="rounded-lg border border-rose-500/30 bg-rose-950/30 p-2 text-xs text-rose-200"
+        >
+          {{ errorMessage }}
+        </p>
+      </div>
     </div>
-  </Teleport>
+  </div>
 </template>

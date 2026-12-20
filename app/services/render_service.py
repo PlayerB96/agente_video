@@ -4,7 +4,7 @@ from pathlib import Path
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.flow import Render
-from app.repositories.render_repository import RenderRepository
+from app.repositories.render_repository import RenderRepository, RenderWithMeta
 from app.services.r2_storage import ObjectStorage
 
 
@@ -20,6 +20,9 @@ class RenderService:
             return await self._renders.list_all(session)
         return await self._renders.list_for_user(session, user_id)
 
+    async def list_renders_with_meta(self, session: AsyncSession, *, user_id: int) -> list[RenderWithMeta]:
+        return await self._renders.list_with_meta_for_user(session, user_id)
+
     async def get_render(
         self,
         session: AsyncSession,
@@ -30,6 +33,15 @@ class RenderService:
         if user_id is None:
             return await self._renders.get(session, render_id)
         return await self._renders.get_for_user(session, render_id, user_id)
+
+    async def get_render_with_meta(
+        self,
+        session: AsyncSession,
+        render_id: int,
+        *,
+        user_id: int,
+    ) -> RenderWithMeta | None:
+        return await self._renders.get_with_meta_for_user(session, render_id, user_id)
 
     async def delete_render(
         self,

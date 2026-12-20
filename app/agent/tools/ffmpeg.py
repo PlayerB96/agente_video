@@ -304,6 +304,47 @@ class FFmpegRenderer:
             raise ToolError(f"FFmpeg no pudo extraer el fotograma: {err[-300:]}")
         return output
 
+    async def extract_span_frames(
+        self,
+        source: str | Path,
+        start_sec: float,
+        end_sec: float,
+        output_dir: Path,
+        *,
+        fps: float = 2.5,
+    ) -> list[tuple[float, Path]]:
+        """Extrae fotogramas de un tramo en una sola pasada. Devuelve (timestamp, ruta)."""
+        output_dir.mkdir(parents=True, exist_ok=True)
+        start = max(0.0, float(start_sec))
+        duration = max(0.4, float(end_sec) - start)
+        rate = max(0.5, float(fps))
+        pattern = output_dir / "span_%04d.jpg"
+        # -ss después de -i: el instante etiquetado coincide con el fotograma extraído.
+        _, err, code = await self._run(
+            self._ffmpeg,
+            "-y",
+            "-loglevel",
+            "error",
+            "-i",
+            str(source),
+            "-ss",
+            f"{start:.3f}",
+            "-t",
+            f"{duration:.3f}",
+            "-vf",
+            f"fps={rate:.3f}",
+            "-q:v",
+            "3",
+            str(pattern),
+        )
+        frames = sorted(output_dir.glob("span_*.jpg"))
+        if code != 0 or not frames:
+            raise ToolError(f"FFmpeg no pudo extraer fotogramas del tramo: {err[-300:]}")
+        stamped: list[tuple[float, Path]] = []
+        for index, path in enumerate(frames):
+            stamped.append((round(start + index / rate, 3), path))
+        return stamped
+
     async def cut(
         self,
         source: Path,

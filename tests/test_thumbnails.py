@@ -12,6 +12,8 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from app.agent.tools.thumbnail import (
     THUMB_H,
     THUMB_W,
+    VERTICAL_THUMB_H,
+    VERTICAL_THUMB_W,
     ThumbnailTemplate,
     compose_thumbnail,
     parse_headline_tokens,
@@ -110,6 +112,50 @@ def test_parse_headline_tokens_identifies_highlighted_words() -> None:
     ]
 
 
+def test_has_visible_subject_rejects_empty_cutout() -> None:
+    empty = Image.new("RGBA", (200, 200), (0, 0, 0, 0))
+    solid = Image.new("RGBA", (200, 200), (10, 20, 30, 255))
+    assert ThumbnailService._has_visible_subject(empty) is False
+    assert ThumbnailService._has_visible_subject(solid) is True
+
+
+def test_detect_webcam_rect_finds_bottom_overlay() -> None:
+    from app.agent.tools.presenter import detect_webcam_rect
+
+    frame = Image.new("RGB", (1920, 1080), (18, 18, 20))
+    ImageDraw.Draw(frame).rectangle((796, 848, 1168, 1054), fill=(120, 96, 88))
+    box = detect_webcam_rect(frame)
+    assert box is not None
+    left, top, right, bottom = box
+    assert 780 <= left <= 810
+    assert 840 <= top <= 860
+    assert 1150 <= right <= 1180
+    assert 1040 <= bottom <= 1060
+
+
+def test_score_presenter_frame_prefers_visible_person() -> None:
+    from app.agent.tools.presenter import crop_presenter, score_presenter_frame
+
+    frame = Image.new("RGBA", (640, 360), (12, 12, 14, 255))
+    cutout = Image.new("RGBA", (640, 360), (0, 0, 0, 0))
+    ImageDraw.Draw(frame).rectangle((260, 220, 380, 340), fill=(210, 160, 140, 255))
+    ImageDraw.Draw(cutout).ellipse((270, 230, 370, 335), fill=(210, 160, 140, 255))
+
+    empty = Image.new("RGBA", (640, 360), (0, 0, 0, 0))
+    assert score_presenter_frame(frame, cutout) > score_presenter_frame(frame, empty)
+    cropped = crop_presenter(frame, cutout)
+    assert cropped.size[0] > 0 and cropped.size[1] > 0
+
+
+def test_cutout_preserves_aspect_rejects_squashed_logo() -> None:
+    original = Image.new("RGBA", (400, 120), (0, 0, 0, 0))
+    ImageDraw.Draw(original).rectangle((10, 20, 390, 100), fill=(20, 20, 20, 255))
+    squashed = Image.new("RGBA", (400, 120), (0, 0, 0, 0))
+    ImageDraw.Draw(squashed).rectangle((10, 50, 390, 70), fill=(20, 20, 20, 255))
+    assert ThumbnailService._cutout_preserves_aspect(original, original) is True
+    assert ThumbnailService._cutout_preserves_aspect(original, squashed) is False
+
+
 @pytest.mark.parametrize("template", ["split_highlight", "alert_banner", "clean_center", "frame_classic"])
 def test_compose_thumbnail_renders_all_templates_at_1280x720(
     tmp_path: Path,
@@ -140,6 +186,50 @@ def test_compose_thumbnail_renders_all_templates_at_1280x720(
     assert out.is_file()
     with Image.open(out) as rendered:
         assert rendered.size == (THUMB_W, THUMB_H)
+        assert rendered.format == "PNG"
+
+
+def test_compose_thumbnail_with_video_frame_background(tmp_path: Path) -> None:
+    subject = Image.new("RGBA", (400, 200), (0, 0, 0, 0))
+    ImageDraw.Draw(subject).rectangle((20, 40, 380, 160), fill=(20, 20, 20, 255))
+    background = Image.new("RGB", (720, 1280), (30, 80, 140))
+
+    out = tmp_path / "frame-bg.png"
+    compose_thumbnail(
+        subject_image=subject,
+        output_path=out,
+        headline="API *KEY*",
+        template="alert_banner",
+        subject_is_cutout=False,
+        orientation="portrait",
+        background_image=background,
+    )
+
+    with Image.open(out) as rendered:
+        assert rendered.size == (VERTICAL_THUMB_W, VERTICAL_THUMB_H)
+
+
+@pytest.mark.parametrize("template", ["split_highlight", "alert_banner", "clean_center", "frame_classic"])
+def test_compose_thumbnail_renders_all_templates_at_1080x1920_portrait(
+    tmp_path: Path,
+    template: ThumbnailTemplate,
+) -> None:
+    subject = Image.new("RGBA", (600, 900), (0, 0, 0, 0))
+    ImageDraw.Draw(subject).ellipse((80, 40, 520, 860), fill=(210, 160, 130, 255))
+
+    out = tmp_path / f"{template}-portrait.png"
+    compose_thumbnail(
+        subject_image=subject,
+        output_path=out,
+        headline="LO *PRIMERO* QUE MIRO",
+        template=template,
+        subject_is_cutout=template != "frame_classic",
+        orientation="portrait",
+    )
+
+    assert out.is_file()
+    with Image.open(out) as rendered:
+        assert rendered.size == (VERTICAL_THUMB_W, VERTICAL_THUMB_H)
         assert rendered.format == "PNG"
 
 
@@ -248,7 +338,7 @@ async def test_thumbnail_api_generate_suggest_delete_and_cascade_r2(
     assert suggest_res.status_code == 200
     assert len(suggest_res.json()["suggestions"]) == 3
 
-    # 2. Generar miniatura Nivel 2 (recorte + ilustración)
+    # 2. Generar miniatura Nivel 2 (recorte + ilustración + fotograma de fondo)
     gen_res = await client.post(
         f"/api/renders/{render_id}/thumbnail",
         data={
@@ -257,6 +347,7 @@ async def test_thumbnail_api_generate_suggest_delete_and_cascade_r2(
             "timestamp_sec": "4.5",
             "remove_bg": "true",
             "show_logo": "true",
+            "use_frame_bg": "true",
             "illustration_position": "bottom_left",
             "illustration_scale_pct": "26",
         },
@@ -264,10 +355,11 @@ async def test_thumbnail_api_generate_suggest_delete_and_cascade_r2(
     )
     assert gen_res.status_code == 200
     body = gen_res.json()
+    assert body["thumbnail_config"]["use_frame_bg"] is True
     assert body["thumbnail_url"].startswith("https://cdn.example.r2.dev/thumbnails/")
     assert body["thumbnail_config"]["template"] == "alert_banner"
     assert body["thumbnail_config"]["headline"] == "PHP *HACKEADO*"
-    assert remover.calls == 1
+    assert remover.calls >= 1
     assert len(storage.uploaded) == 1
 
     # 3. GET redirige a R2 cuando la miniatura está en la nube

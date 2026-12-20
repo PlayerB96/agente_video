@@ -1,6 +1,7 @@
+from datetime import datetime
 from uuid import uuid4
 
-from sqlalchemy import Boolean, Float, ForeignKey, Integer, String, Text
+from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.base import Base, TimestampMixin
@@ -93,3 +94,6 @@ class Render(TimestampMixin, Base):
     thumbnail_storage_key: Mapped[str | None] = mapped_column(Text, nullable=True)
     thumbnail_url: Mapped[str | None] = mapped_column(Text, nullable=True)
     thumbnail_config: Mapped[str | None] = mapped_column(Text, nullable=True)
+    youtube_video_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    youtube_url: Mapped[str | None] = mapped_column(Text, nullable=True)
+    youtube_published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

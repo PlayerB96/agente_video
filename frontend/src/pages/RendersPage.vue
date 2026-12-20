@@ -1,30 +1,37 @@
 <script setup lang="ts">
 import {
   AlertTriangle,
+  CheckCircle2,
   Download,
+  ExternalLink,
   Film,
   Image as ImageIcon,
   Loader2,
   Maximize2,
   RefreshCw,
+  Share2,
   Sparkles,
   Trash2,
   X,
 } from '@lucide/vue'
 import { computed, onMounted, onUnmounted, ref } from 'vue'
+import ShareYouTubeModal from '@/components/ShareYouTubeModal.vue'
 import ThumbnailStudioModal from '@/components/ThumbnailStudioModal.vue'
 import { ApiError, withAuthToken } from '@/services/api'
 import { deleteRender, listActiveFlows, listRenders, openRenderEvents } from '@/services/flows'
-import { deleteRenderThumbnail } from '@/services/thumbnails'
+import { clearThumbnailDraft } from '@/services/thumbnailDrafts'
+import { isYouTubePublished } from '@/services/youtubeShare'
 import type { ActiveFlowItem, FlowEvent, RenderItem } from '@/types/flow'
+
+type DetailTab = 'video' | 'thumbnail'
 
 const renders = ref<RenderItem[]>([])
 const activeFlows = ref<ActiveFlowItem[]>([])
-const studioRender = ref<RenderItem | null>(null)
+const shareRender = ref<RenderItem | null>(null)
 const detailRender = ref<RenderItem | null>(null)
+const detailTab = ref<DetailTab>('video')
 const isLoading = ref(false)
 const deletingId = ref<number | null>(null)
-const deletingThumbId = ref<number | null>(null)
 const pendingDelete = ref<RenderItem | null>(null)
 const errorMessage = ref<string | null>(null)
 // Progreso en vivo por ejecución (run_id), llegado por el stream de eventos.
@@ -36,6 +43,16 @@ let refreshTimer: ReturnType<typeof setTimeout> | null = null
 let fallbackTimer: ReturnType<typeof setInterval> | null = null
 
 const thumbnailCount = computed(() => renders.value.filter((item) => Boolean(item.thumbnail_url)).length)
+
+const VERTICAL_PLATFORMS = new Set(['youtube_shorts', 'tiktok', 'instagram_reels'])
+
+function isShortsRender(item: RenderItem): boolean {
+  if (item.platform && VERTICAL_PLATFORMS.has(item.platform)) return true
+  if (item.kind === 'long_form') return false
+  if (item.platform === 'youtube_landscape') return false
+  // Fallback si aún no llega platform: clips cortos se tratan como Shorts.
+  return item.kind === 'clip' && item.end_sec - item.start_sec <= 60
+}
 
 function progressLabel(runId: string): string | null {
   const progress = liveProgress.value[runId]
@@ -112,9 +129,11 @@ async function confirmDelete(): Promise<void> {
   errorMessage.value = null
   try {
     await deleteRender(target.id)
+    clearThumbnailDraft(target.id)
     renders.value = renders.value.filter((item) => item.id !== target.id)
     if (detailRender.value?.id === target.id) {
       detailRender.value = null
+      detailTab.value = 'video'
     }
     pendingDelete.value = null
   } catch (error) {
@@ -127,34 +146,40 @@ async function confirmDelete(): Promise<void> {
 
 function handleKeydown(event: KeyboardEvent): void {
   if (event.key !== 'Escape') return
-  if (studioRender.value) {
-    studioRender.value = null
-    return
-  }
   if (pendingDelete.value) {
     cancelDelete()
     return
   }
   if (detailRender.value) {
     detailRender.value = null
+    detailTab.value = 'video'
   }
 }
 
-function openDetail(render: RenderItem): void {
+function openDetail(render: RenderItem, tab: DetailTab = 'video'): void {
   detailRender.value = render
+  detailTab.value = tab
 }
 
-function openThumbnailStudio(render: RenderItem): void {
-  studioRender.value = render
+function closeDetail(): void {
+  detailRender.value = null
+  detailTab.value = 'video'
 }
 
 function handleThumbnailUpdated(updated: RenderItem): void {
   renders.value = renders.value.map((item) => (item.id === updated.id ? updated : item))
-  if (studioRender.value?.id === updated.id) {
-    studioRender.value = updated
-  }
   if (detailRender.value?.id === updated.id) {
     detailRender.value = updated
+  }
+}
+
+function handleYouTubePublished(updated: RenderItem): void {
+  renders.value = renders.value.map((item) => (item.id === updated.id ? { ...item, ...updated } : item))
+  if (detailRender.value?.id === updated.id) {
+    detailRender.value = { ...detailRender.value, ...updated }
+  }
+  if (shareRender.value?.id === updated.id) {
+    shareRender.value = { ...shareRender.value, ...updated }
   }
 }
 
@@ -162,25 +187,8 @@ function handleThumbnailDeleted(renderId: number): void {
   const patch = (item: RenderItem): RenderItem =>
     item.id === renderId ? { ...item, thumbnail_url: null, thumbnail_config: null } : item
   renders.value = renders.value.map(patch)
-  if (studioRender.value?.id === renderId) {
-    studioRender.value = patch(studioRender.value)
-  }
   if (detailRender.value?.id === renderId) {
     detailRender.value = patch(detailRender.value)
-  }
-}
-
-async function removeThumbnailDirect(render: RenderItem): Promise<void> {
-  if (deletingThumbId.value !== null) return
-  deletingThumbId.value = render.id
-  errorMessage.value = null
-  try {
-    await deleteRenderThumbnail(render.id)
-    handleThumbnailDeleted(render.id)
-  } catch (error) {
-    errorMessage.value = error instanceof ApiError ? error.message : 'No se pudo eliminar la miniatura'
-  } finally {
-    deletingThumbId.value = null
   }
 }
 
@@ -250,9 +258,18 @@ function formatTime(iso: string): string {
   })
 }
 
-const groupedRenders = computed(() => {
-  const groups = new Map<string, { dayKey: string; label: string; items: RenderItem[] }>()
-  for (const item of renders.value) {
+type DayGroup = { dayKey: string; label: string; items: RenderItem[] }
+type FormatGroup = {
+  key: 'shorts' | 'video'
+  label: string
+  hint: string
+  items: RenderItem[]
+  days: DayGroup[]
+}
+
+function groupByDay(items: RenderItem[]): DayGroup[] {
+  const groups = new Map<string, DayGroup>()
+  for (const item of items) {
     const date = parseUtcDate(item.created_at)
     const key = limaDayKey(date)
     const existing = groups.get(key)
@@ -263,7 +280,35 @@ const groupedRenders = computed(() => {
     }
   }
   return Array.from(groups.values())
+}
+
+const formatGroups = computed((): FormatGroup[] => {
+  const shorts = renders.value.filter((item) => isShortsRender(item))
+  const videos = renders.value.filter((item) => !isShortsRender(item))
+  const groups: FormatGroup[] = []
+  if (shorts.length > 0) {
+    groups.push({
+      key: 'shorts',
+      label: 'Shorts (vertical)',
+      hint: 'Vista del canal de YouTube · proporción 2:3',
+      items: shorts,
+      days: groupByDay(shorts),
+    })
+  }
+  if (videos.length > 0) {
+    groups.push({
+      key: 'video',
+      label: 'Video normal',
+      hint: 'Formato horizontal o video largo',
+      items: videos,
+      days: groupByDay(videos),
+    })
+  }
+  return groups
 })
+
+const shortsCount = computed(() => formatGroups.value.find((g) => g.key === 'shorts')?.items.length ?? 0)
+const videoCount = computed(() => formatGroups.value.find((g) => g.key === 'video')?.items.length ?? 0)
 
 onMounted(() => {
   void loadAll()
@@ -297,7 +342,7 @@ onUnmounted(() => {
           v-if="renders.length > 0"
           class="rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-1.5 font-mono text-[11px] text-zinc-400"
         >
-          {{ renders.length }} videos · {{ thumbnailCount }} con miniatura
+          {{ shortsCount }} shorts · {{ videoCount }} video · {{ thumbnailCount }} con miniatura
         </div>
         <button
           type="button"
@@ -364,87 +409,168 @@ onUnmounted(() => {
       </p>
     </div>
 
-    <div v-else-if="groupedRenders.length > 0" class="space-y-5">
-      <section v-for="group in groupedRenders" :key="group.dayKey" class="space-y-2">
-        <div class="flex items-center justify-between border-b border-zinc-800/80 pb-1.5">
-          <h3 class="text-xs font-semibold uppercase tracking-wider text-zinc-300">{{ group.label }}</h3>
+    <div v-else-if="formatGroups.length > 0" class="space-y-8">
+      <section v-for="format in formatGroups" :key="format.key" class="space-y-4">
+        <div class="flex flex-wrap items-end justify-between gap-2 border-b border-zinc-800 pb-2">
+          <div>
+            <h3 class="text-sm font-semibold text-zinc-100">{{ format.label }}</h3>
+            <p class="text-[11px] text-zinc-500">{{ format.hint }}</p>
+          </div>
           <span class="font-mono text-[11px] text-zinc-500">
-            {{ group.items.length }} {{ group.items.length === 1 ? 'video' : 'videos' }}
+            {{ format.items.length }} {{ format.items.length === 1 ? 'video' : 'videos' }}
           </span>
         </div>
 
-        <div class="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
-          <article
-            v-for="render in group.items"
-            :key="`${render.run_id}-${render.id}`"
-            class="group overflow-hidden rounded-xl border border-zinc-800 bg-zinc-900/60 transition-colors hover:border-zinc-700"
-          >
-            <button type="button" class="relative block w-full text-left" @click="openDetail(render)">
-              <img
-                v-if="render.thumbnail_url"
-                :src="mediaUrl(render.thumbnail_url)"
-                :alt="render.title"
-                class="h-36 w-full bg-black object-cover"
-              />
-              <video
-                v-else
-                class="pointer-events-none h-36 w-full bg-black object-contain"
-                muted
-                playsinline
-                preload="metadata"
-                :src="mediaUrl(render.url)"
-              />
-              <span
-                class="absolute inset-0 flex items-center justify-center bg-black/0 opacity-0 transition-all group-hover:bg-black/35 group-hover:opacity-100"
-              >
-                <span
-                  class="inline-flex items-center gap-1.5 rounded-full border border-zinc-700 bg-zinc-950/90 px-3 py-1.5 text-[11px] font-medium text-zinc-100"
-                >
-                  <Maximize2 class="h-3.5 w-3.5" />
-                  Ver completo
-                </span>
-              </span>
-              <span
-                v-if="render.kind === 'long_form'"
-                class="absolute left-2 top-2 rounded border border-violet-500/40 bg-violet-950/80 px-1.5 py-0.5 text-[9px] font-semibold uppercase text-violet-300"
-              >
-                Largo
-              </span>
-              <span
-                class="absolute right-2 top-2 inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[9px] font-semibold uppercase"
-                :class="
-                  render.thumbnail_url
-                    ? 'border-emerald-500/40 bg-emerald-950/80 text-emerald-300'
-                    : 'border-zinc-700 bg-zinc-950/80 text-zinc-400'
-                "
-              >
-                <ImageIcon class="h-3 w-3" />
-                {{ render.thumbnail_url ? 'Miniatura' : 'Sin mini' }}
-              </span>
-            </button>
+        <div v-for="group in format.days" :key="`${format.key}-${group.dayKey}`" class="space-y-2">
+          <div class="flex items-center justify-between">
+            <h4 class="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">{{ group.label }}</h4>
+            <span class="font-mono text-[10px] text-zinc-600">
+              {{ group.items.length }} {{ group.items.length === 1 ? 'video' : 'videos' }}
+            </span>
+          </div>
 
-            <div class="flex items-center gap-2 p-2.5">
-              <div class="min-w-0 flex-1">
-                <h4 class="truncate text-xs font-semibold text-zinc-100" :title="render.title">{{ render.title }}</h4>
-                <p class="mt-0.5 truncate font-mono text-[10px] text-zinc-500">
-                  {{ formatSeconds(render.start_sec) }}–{{ formatSeconds(render.end_sec) }} ·
-                  {{ formatSize(render.size_bytes) }} · #{{ render.id }}
-                </p>
-              </div>
-              <button
-                type="button"
-                class="inline-flex shrink-0 items-center gap-1 rounded-md border border-zinc-800 bg-zinc-950 px-2 py-1.5 text-[11px] font-medium text-zinc-200 hover:border-emerald-500/50 hover:text-emerald-300"
-                @click="openDetail(render)"
-              >
-                Abrir
+          <div
+            class="grid gap-3"
+            :class="
+              format.key === 'shorts'
+                ? 'grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 2xl:grid-cols-7'
+                : 'grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4'
+            "
+          >
+            <article
+              v-for="render in group.items"
+              :key="`${render.run_id}-${render.id}`"
+              class="group overflow-hidden rounded-xl border border-zinc-800 bg-zinc-900/60 transition-colors hover:border-zinc-700"
+              :class="format.key === 'shorts' ? 'mx-auto w-full max-w-[200px]' : ''"
+            >
+              <button type="button" class="relative block w-full text-left" @click="openDetail(render)">
+                <div
+                  class="relative w-full overflow-hidden bg-black"
+                  :class="format.key === 'shorts' ? 'aspect-[2/3]' : 'aspect-video'"
+                >
+                  <img
+                    v-if="render.thumbnail_url"
+                    :src="mediaUrl(render.thumbnail_url)"
+                    :alt="render.title"
+                    class="absolute inset-0 h-full w-full object-cover"
+                  />
+                  <video
+                    v-else
+                    class="pointer-events-none absolute inset-0 h-full w-full"
+                    :class="format.key === 'shorts' ? 'object-cover' : 'object-contain'"
+                    muted
+                    playsinline
+                    preload="metadata"
+                    :src="mediaUrl(render.url)"
+                  />
+                  <span
+                    class="absolute inset-0 flex items-center justify-center bg-black/0 opacity-0 transition-all group-hover:bg-black/40 group-hover:opacity-100"
+                  >
+                    <span
+                      class="inline-flex items-center gap-1 rounded-full border border-zinc-700 bg-zinc-950/90 px-2.5 py-1 text-[10px] font-medium text-zinc-100"
+                    >
+                      <Maximize2 class="h-3 w-3" />
+                      Ver
+                    </span>
+                  </span>
+                  <span
+                    class="absolute left-1.5 top-1.5 rounded border px-1 py-0.5 text-[8px] font-semibold uppercase"
+                    :class="
+                      format.key === 'shorts'
+                        ? 'border-rose-500/40 bg-rose-950/80 text-rose-300'
+                        : 'border-sky-500/40 bg-sky-950/80 text-sky-300'
+                    "
+                  >
+                    {{ format.key === 'shorts' ? 'Shorts' : render.kind === 'long_form' ? 'Largo' : 'Video' }}
+                  </span>
+                  <span
+                    class="absolute right-1.5 top-1.5 inline-flex items-center gap-0.5 rounded border px-1 py-0.5 text-[8px] font-semibold uppercase"
+                    :class="
+                      render.thumbnail_url
+                        ? 'border-emerald-500/40 bg-emerald-950/80 text-emerald-300'
+                        : 'border-zinc-700 bg-zinc-950/80 text-zinc-400'
+                    "
+                  >
+                    <ImageIcon class="h-2.5 w-2.5" />
+                    {{ render.thumbnail_url ? 'Mini' : 'No' }}
+                  </span>
+                </div>
               </button>
-            </div>
-          </article>
+
+              <div
+                class="flex flex-col gap-1.5"
+                :class="format.key === 'shorts' ? 'p-2' : 'p-2.5'"
+              >
+                <div class="min-w-0">
+                  <h4
+                    class="font-semibold text-zinc-100"
+                    :class="format.key === 'shorts' ? 'line-clamp-2 text-[11px] leading-snug' : 'truncate text-xs'"
+                    :title="render.title"
+                  >
+                    {{ render.title }}
+                  </h4>
+                  <p class="mt-0.5 truncate font-mono text-[9px] text-zinc-500">
+                    {{ formatSeconds(render.start_sec) }}–{{ formatSeconds(render.end_sec) }} ·
+                    {{ formatSize(render.size_bytes) }}
+                  </p>
+                </div>
+                <div class="flex items-center gap-1">
+                  <button
+                    type="button"
+                    class="inline-flex flex-1 items-center justify-center rounded-md border border-zinc-800 bg-zinc-950 px-2 py-1 text-[10px] font-medium text-zinc-200 hover:border-emerald-500/50 hover:text-emerald-300"
+                    @click="openDetail(render)"
+                  >
+                    Abrir
+                  </button>
+                  <a
+                    v-if="isYouTubePublished(render) && render.youtube_url"
+                    :href="render.youtube_url"
+                    target="_blank"
+                    rel="noopener"
+                    class="inline-flex flex-1 items-center justify-center gap-1 rounded-md border border-emerald-500/40 bg-emerald-950/40 px-2 py-1 text-[10px] font-medium text-emerald-300 hover:bg-emerald-950/70"
+                    title="Ver en YouTube"
+                  >
+                    <CheckCircle2 class="h-3 w-3 shrink-0" />
+                    Publicado
+                    <ExternalLink class="h-2.5 w-2.5 shrink-0 opacity-70" />
+                  </a>
+                  <span
+                    v-else-if="isYouTubePublished(render)"
+                    class="inline-flex flex-1 items-center justify-center gap-1 rounded-md border border-emerald-500/40 bg-emerald-950/40 px-2 py-1 text-[10px] font-medium text-emerald-300"
+                    title="Publicado en YouTube"
+                  >
+                    <CheckCircle2 class="h-3 w-3 shrink-0" />
+                    Publicado
+                  </span>
+                  <button
+                    v-else
+                    type="button"
+                    class="inline-flex flex-1 items-center justify-center gap-1 rounded-md border border-emerald-500/30 bg-emerald-950/30 px-2 py-1 text-[10px] font-medium text-emerald-300 hover:bg-emerald-950/60"
+                    title="Compartir en YouTube"
+                    @click="shareRender = render"
+                  >
+                    <Share2 class="h-3 w-3 shrink-0" />
+                    YouTube
+                  </button>
+                  <button
+                    type="button"
+                    class="inline-flex items-center justify-center rounded-md border border-rose-500/30 bg-rose-950/30 px-2 py-1 text-rose-300 hover:bg-rose-950/60 disabled:opacity-40"
+                    title="Eliminar video"
+                    :disabled="deletingId === render.id"
+                    @click="requestDelete(render)"
+                  >
+                    <Loader2 v-if="deletingId === render.id" class="h-3 w-3 animate-spin" />
+                    <Trash2 v-else class="h-3 w-3" />
+                  </button>
+                </div>
+              </div>
+            </article>
+          </div>
         </div>
       </section>
     </div>
 
-    <!-- Modal de detalle: video + miniatura del mismo render -->
+    <!-- Modal único: Video | Miniatura -->
     <Teleport to="body">
       <div
         v-if="detailRender"
@@ -452,10 +578,11 @@ onUnmounted(() => {
         role="dialog"
         aria-modal="true"
         aria-labelledby="render-detail-title"
-        @click.self="detailRender = null"
+        @click.self="closeDetail"
       >
         <div
-          class="flex max-h-[92vh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl border border-zinc-800 bg-zinc-950 shadow-2xl"
+          class="flex max-h-[92vh] w-full flex-col overflow-hidden rounded-2xl border border-zinc-800 bg-zinc-950 shadow-2xl"
+          :class="detailTab === 'thumbnail' ? 'max-w-5xl' : isShortsRender(detailRender) ? 'max-w-3xl' : 'max-w-4xl'"
         >
           <div class="flex items-start justify-between gap-3 border-b border-zinc-800 px-4 py-3">
             <div class="min-w-0">
@@ -464,10 +591,20 @@ onUnmounted(() => {
                   {{ detailRender.title }}
                 </h3>
                 <span
-                  v-if="detailRender.kind === 'long_form'"
-                  class="rounded border border-violet-500/40 bg-violet-950/50 px-1.5 py-0.5 text-[9px] font-semibold uppercase text-violet-300"
+                  class="rounded border px-1.5 py-0.5 text-[9px] font-semibold uppercase"
+                  :class="
+                    isShortsRender(detailRender)
+                      ? 'border-rose-500/40 bg-rose-950/50 text-rose-300'
+                      : 'border-sky-500/40 bg-sky-950/50 text-sky-300'
+                  "
                 >
-                  Video largo
+                  {{
+                    isShortsRender(detailRender)
+                      ? 'Shorts'
+                      : detailRender.kind === 'long_form'
+                        ? 'Video largo'
+                        : 'Video'
+                  }}
                 </span>
               </div>
               <p class="mt-0.5 font-mono text-[11px] text-zinc-500">
@@ -480,23 +617,104 @@ onUnmounted(() => {
               type="button"
               class="rounded-md p-1.5 text-zinc-400 hover:bg-zinc-900 hover:text-zinc-100"
               aria-label="Cerrar"
-              @click="detailRender = null"
+              @click="closeDetail"
             >
               <X class="h-4 w-4" />
             </button>
           </div>
 
-          <div class="grid flex-1 gap-4 overflow-y-auto p-4 md:grid-cols-2">
-            <section class="space-y-2">
-              <p class="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">Video</p>
-              <video
-                class="aspect-video w-full rounded-lg border border-zinc-800 bg-black object-contain"
-                controls
-                playsinline
-                preload="metadata"
-                :poster="mediaUrl(detailRender.thumbnail_url) || undefined"
-                :src="mediaUrl(detailRender.url)"
-              />
+          <div class="flex items-center gap-1 border-b border-zinc-800 px-4 pt-2">
+            <button
+              type="button"
+              class="rounded-t-md px-3 py-2 text-xs font-medium transition-colors"
+              :class="
+                detailTab === 'video'
+                  ? 'border-b-2 border-emerald-400 text-emerald-300'
+                  : 'text-zinc-500 hover:text-zinc-300'
+              "
+              @click="detailTab = 'video'"
+            >
+              Video
+            </button>
+            <button
+              type="button"
+              class="inline-flex items-center gap-1.5 rounded-t-md px-3 py-2 text-xs font-medium transition-colors"
+              :class="
+                detailTab === 'thumbnail'
+                  ? 'border-b-2 border-emerald-400 text-emerald-300'
+                  : 'text-zinc-500 hover:text-zinc-300'
+              "
+              @click="detailTab = 'thumbnail'"
+            >
+              <Sparkles class="h-3 w-3" />
+              Miniatura
+              <span
+                class="rounded px-1 py-0.5 text-[9px] font-semibold uppercase"
+                :class="
+                  detailRender.thumbnail_url
+                    ? 'bg-emerald-500/15 text-emerald-300'
+                    : 'bg-zinc-900 text-zinc-500'
+                "
+              >
+                {{ detailRender.thumbnail_url ? 'Lista' : 'Pendiente' }}
+              </span>
+            </button>
+          </div>
+
+          <div v-if="detailTab === 'video'" class="flex-1 overflow-y-auto p-4">
+            <div
+              class="mx-auto w-full space-y-3"
+              :class="
+                isShortsRender(detailRender) && detailRender.thumbnail_url
+                  ? 'max-w-3xl'
+                  : isShortsRender(detailRender)
+                    ? 'max-w-[280px]'
+                    : 'max-w-3xl'
+              "
+            >
+              <div
+                class="gap-4"
+                :class="
+                  isShortsRender(detailRender) && detailRender.thumbnail_url
+                    ? 'grid items-start md:grid-cols-[220px_minmax(0,280px)] md:justify-center'
+                    : ''
+                "
+              >
+                <div
+                  v-if="isShortsRender(detailRender) && detailRender.thumbnail_url"
+                  class="mx-auto w-full max-w-[220px] space-y-2"
+                >
+                  <p class="text-center text-[11px] text-zinc-400">Así se ve en el canal de YouTube</p>
+                  <div class="aspect-[2/3] w-full overflow-hidden rounded-xl border border-zinc-800 bg-black">
+                    <img
+                      :src="mediaUrl(detailRender.thumbnail_url)"
+                      :alt="`Miniatura de ${detailRender.title}`"
+                      class="h-full w-full object-cover object-center"
+                    />
+                  </div>
+                </div>
+                <div class="space-y-2">
+                  <p
+                    v-if="isShortsRender(detailRender)"
+                    class="text-center text-[11px] text-zinc-400"
+                  >
+                    Video del Short
+                  </p>
+                  <video
+                    class="mx-auto w-full rounded-lg border border-zinc-800 bg-black object-contain"
+                    :class="isShortsRender(detailRender) ? 'aspect-[9/16] max-h-[70vh] max-w-[280px]' : 'aspect-video'"
+                    controls
+                    playsinline
+                    preload="metadata"
+                    :poster="
+                      isShortsRender(detailRender)
+                        ? undefined
+                        : mediaUrl(detailRender.thumbnail_url) || undefined
+                    "
+                    :src="mediaUrl(detailRender.url)"
+                  />
+                </div>
+              </div>
               <div class="flex flex-wrap gap-1.5">
                 <a
                   :href="downloadHref(detailRender.url)"
@@ -510,6 +728,14 @@ onUnmounted(() => {
                 </a>
                 <button
                   type="button"
+                  class="inline-flex items-center gap-1.5 rounded-md border border-emerald-500/30 bg-emerald-950/30 px-2.5 py-1.5 text-[11px] font-medium text-emerald-300 hover:bg-emerald-950/60"
+                  @click="detailTab = 'thumbnail'"
+                >
+                  <Sparkles class="h-3.5 w-3.5" />
+                  {{ detailRender.thumbnail_url ? 'Editar miniatura' : 'Crear miniatura' }}
+                </button>
+                <button
+                  type="button"
                   class="inline-flex items-center gap-1.5 rounded-md border border-rose-500/30 bg-rose-950/30 px-2.5 py-1.5 text-[11px] font-medium text-rose-300 hover:bg-rose-950/60 disabled:opacity-40"
                   :disabled="deletingId === detailRender.id"
                   @click="requestDelete(detailRender)"
@@ -519,90 +745,24 @@ onUnmounted(() => {
                   Eliminar
                 </button>
               </div>
-            </section>
+            </div>
+          </div>
 
-            <section class="space-y-2">
-              <div class="flex items-center justify-between gap-2">
-                <p class="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
-                  Miniatura de este video
-                </p>
-                <span
-                  class="rounded px-1.5 py-0.5 text-[10px] font-medium"
-                  :class="
-                    detailRender.thumbnail_url
-                      ? 'bg-emerald-500/15 text-emerald-300'
-                      : 'bg-zinc-900 text-zinc-500'
-                  "
-                >
-                  {{ detailRender.thumbnail_url ? 'Lista' : 'Pendiente' }}
-                </span>
-              </div>
-
-              <div v-if="detailRender.thumbnail_url" class="space-y-2">
-                <img
-                  :src="mediaUrl(detailRender.thumbnail_url)"
-                  :alt="`Miniatura de ${detailRender.title}`"
-                  class="aspect-video w-full rounded-lg border border-zinc-800 bg-black object-cover"
-                />
-                <p
-                  v-if="detailRender.thumbnail_config?.headline"
-                  class="truncate text-[11px] text-zinc-400"
-                >
-                  {{ detailRender.thumbnail_config.headline }}
-                </p>
-                <div class="flex flex-wrap gap-1.5">
-                  <button
-                    type="button"
-                    class="inline-flex items-center gap-1.5 rounded-md border border-emerald-500/40 bg-emerald-950/40 px-2.5 py-1.5 text-[11px] font-medium text-emerald-300 hover:bg-emerald-950/70"
-                    @click="openThumbnailStudio(detailRender)"
-                  >
-                    <Sparkles class="h-3.5 w-3.5" />
-                    Editar
-                  </button>
-                  <a
-                    :href="downloadHref(detailRender.thumbnail_url)"
-                    :download="`miniatura-${detailRender.id}.png`"
-                    :target="detailRender.thumbnail_url.startsWith('/') ? undefined : '_blank'"
-                    :rel="detailRender.thumbnail_url.startsWith('/') ? undefined : 'noopener'"
-                    class="inline-flex items-center gap-1.5 rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-[11px] font-medium text-zinc-200 hover:bg-zinc-800"
-                  >
-                    <Download class="h-3.5 w-3.5" />
-                    PNG
-                  </a>
-                  <button
-                    type="button"
-                    class="inline-flex items-center gap-1.5 rounded-md border border-rose-500/30 bg-rose-950/30 px-2.5 py-1.5 text-[11px] font-medium text-rose-300 hover:bg-rose-950/60 disabled:opacity-40"
-                    :disabled="deletingThumbId === detailRender.id"
-                    @click="removeThumbnailDirect(detailRender)"
-                  >
-                    <Loader2 v-if="deletingThumbId === detailRender.id" class="h-3.5 w-3.5 animate-spin" />
-                    <Trash2 v-else class="h-3.5 w-3.5" />
-                    Quitar
-                  </button>
-                </div>
-              </div>
-
-              <button
-                v-else
-                type="button"
-                class="flex w-full flex-col items-center justify-center gap-2 rounded-lg border border-dashed border-zinc-700 bg-zinc-900/40 px-4 py-10 text-center transition-colors hover:border-emerald-500/50 hover:bg-emerald-950/15"
-                @click="openThumbnailStudio(detailRender)"
-              >
-                <ImageIcon class="h-6 w-6 text-emerald-400" />
-                <span class="text-xs font-medium text-zinc-100">Crear miniatura para este video</span>
-                <span class="text-[11px] text-zinc-500">Fotograma, plantilla y texto del mismo render</span>
-              </button>
-            </section>
+          <div v-else class="flex-1 overflow-y-auto p-4">
+            <ThumbnailStudioModal
+              :render="detailRender"
+              @updated="handleThumbnailUpdated"
+              @deleted="handleThumbnailDeleted"
+            />
           </div>
         </div>
       </div>
     </Teleport>
 
-    <ThumbnailStudioModal
-      :render="studioRender"
-      @close="studioRender = null"
-      @updated="handleThumbnailUpdated"
-      @deleted="handleThumbnailDeleted"
+    <ShareYouTubeModal
+      :render="shareRender"
+      @close="shareRender = null"
+      @published="handleYouTubePublished"
     />
 
     <Teleport to="body">

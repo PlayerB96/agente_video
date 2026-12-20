@@ -10,12 +10,26 @@ from fastapi.responses import FileResponse, RedirectResponse, Response, Streamin
 from app.agent.tools.base import ToolError
 from app.core.dependencies import CurrentUser, DbSession, get_current_user
 from app.models.flow import Render
+from app.repositories.flow_repository import FlowRepository
 from app.schemas.flow import RenderRead
 from app.schemas.thumbnail import IllustrationPosition, ThumbnailSuggestResponse, ThumbnailTemplate
-from app.services.container import get_event_bus, get_render_service, get_thumbnail_service
+from app.schemas.youtube_share import (
+    YouTubeMarkPublishedRequest,
+    YouTubeShareRequest,
+    YouTubeShareResponse,
+    YouTubeShareSuggestRequest,
+    YouTubeShareSuggestResponse,
+)
+from app.services.container import (
+    get_event_bus,
+    get_render_service,
+    get_thumbnail_service,
+    get_youtube_share_service,
+)
 from app.services.event_bus import GLOBAL_CHANNEL, FlowEventBus
 from app.services.render_service import RenderService
 from app.services.thumbnail_service import ALLOWED_IMAGE_CONTENT_TYPES, ThumbnailService
+from app.services.youtube_share_service import YouTubeShareService
 
 router = APIRouter(
     prefix="/renders",
@@ -25,6 +39,7 @@ router = APIRouter(
 
 RenderServiceDep = Annotated[RenderService, Depends(get_render_service)]
 ThumbnailServiceDep = Annotated[ThumbnailService, Depends(get_thumbnail_service)]
+YouTubeShareServiceDep = Annotated[YouTubeShareService, Depends(get_youtube_share_service)]
 EventBusDep = Annotated[FlowEventBus, Depends(get_event_bus)]
 KEEPALIVE_SEC = 15
 MAX_UPLOAD_IMAGE_BYTES = 15 * 1024 * 1024  # 15 MB
@@ -53,7 +68,12 @@ def _thumbnail_url_for(render: Render) -> str | None:
     return None
 
 
-def _to_read(render: Render) -> RenderRead:
+def _to_read(
+    render: Render,
+    *,
+    platform: str | None = None,
+    mode: str | None = None,
+) -> RenderRead:
     return RenderRead(
         id=render.id,
         run_id=render.run_id,
@@ -64,8 +84,13 @@ def _to_read(render: Render) -> RenderRead:
         created_at=render.created_at,
         url=render.public_url or f"/api/renders/{render.id}/file?v={render.run_id}",
         kind=render.kind,
+        platform=platform,
+        mode=mode,
         thumbnail_url=_thumbnail_url_for(render),
         thumbnail_config=_parse_thumbnail_config(render.thumbnail_config),
+        youtube_video_id=render.youtube_video_id,
+        youtube_url=render.youtube_url,
+        youtube_published_at=render.youtube_published_at,
     )
 
 
@@ -75,8 +100,8 @@ async def list_renders(
     service: RenderServiceDep,
     user: CurrentUser,
 ) -> list[RenderRead]:
-    renders = await service.list_renders(session, user_id=user.id)
-    return [_to_read(render) for render in renders]
+    items = await service.list_renders_with_meta(session, user_id=user.id)
+    return [_to_read(item.render, platform=item.platform, mode=item.mode) for item in items]
 
 
 @router.get("/events", summary="Cambios en vivo: clips nuevos, progreso y estado de ejecuciones (SSE)")
@@ -167,6 +192,7 @@ async def generate_render_thumbnail(
     timestamp_sec: Annotated[float, Form(ge=0.0)] = 1.0,
     remove_bg: Annotated[bool, Form()] = True,
     show_logo: Annotated[bool, Form()] = True,
+    use_frame_bg: Annotated[bool, Form()] = False,
     illustration_position: Annotated[IllustrationPosition, Form()] = "bottom_left",
     illustration_scale_pct: Annotated[int, Form(ge=10, le=48)] = 24,
     accent_color: Annotated[str | None, Form()] = None,
@@ -184,6 +210,7 @@ async def generate_render_thumbnail(
             timestamp_sec=timestamp_sec,
             remove_bg=remove_bg,
             show_logo=show_logo,
+            use_frame_bg=use_frame_bg,
             illustration_position=illustration_position,
             illustration_scale_pct=illustration_scale_pct,
             accent_color=accent_color,
@@ -194,7 +221,12 @@ async def generate_render_thumbnail(
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ToolError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    return _to_read(render)
+    run = await FlowRepository().get_run(session, render.run_id)
+    return _to_read(
+        render,
+        platform=run.platform if run else None,
+        mode=run.mode if run else None,
+    )
 
 
 @router.api_route(
@@ -260,3 +292,109 @@ async def suggest_render_thumbnail_texts(
     except ToolError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     return ThumbnailSuggestResponse(suggestions=suggestions)
+
+
+@router.post(
+    "/{render_id}/share/youtube/suggest",
+    response_model=YouTubeShareSuggestResponse,
+    summary="Sugiere título, descripción y tags SEO para YouTube",
+)
+async def suggest_youtube_share(
+    render_id: int,
+    session: DbSession,
+    service: YouTubeShareServiceDep,
+    user: CurrentUser,
+    payload: YouTubeShareSuggestRequest | None = None,
+) -> YouTubeShareSuggestResponse:
+    body = payload or YouTubeShareSuggestRequest()
+    try:
+        draft, fmt, duration, platform, mode = await service.suggest(
+            session,
+            render_id,
+            user_id=user.id,
+            share_format=body.format,
+        )
+    except ToolError as exc:
+        detail = str(exc)
+        lowered = detail.lower()
+        status = 404 if "no encontrad" in lowered else 422
+        raise HTTPException(status_code=status, detail=detail) from exc
+    return YouTubeShareSuggestResponse(
+        title=draft.title,
+        description=draft.description,
+        tags=draft.tags,
+        suggested_format=fmt,
+        duration_sec=duration,
+        platform=platform,
+        mode=mode,
+    )
+
+
+@router.post(
+    "/{render_id}/share/youtube",
+    response_model=YouTubeShareResponse,
+    summary="Publica el render en YouTube (Shorts o video)",
+)
+async def share_render_to_youtube(
+    render_id: int,
+    payload: YouTubeShareRequest,
+    session: DbSession,
+    service: YouTubeShareServiceDep,
+    user: CurrentUser,
+) -> YouTubeShareResponse:
+    try:
+        result, thumb_ok, thumb_error = await service.share(
+            session,
+            render_id,
+            user_id=user.id,
+            account_id=payload.account_id,
+            share_format=payload.format,
+            title=payload.title,
+            description=payload.description,
+            tags=payload.tags,
+            privacy_status=payload.privacy_status,
+        )
+    except ToolError as exc:
+        detail = str(exc)
+        lowered = detail.lower()
+        if "no encontrad" in lowered:
+            status = 404
+        elif "expir" in lowered or "revocad" in lowered or "conect" in lowered:
+            status = 409
+        else:
+            status = 422
+        raise HTTPException(status_code=status, detail=detail) from exc
+    return YouTubeShareResponse(
+        video_id=result.video_id,
+        watch_url=result.watch_url,
+        privacy_status=result.privacy_status,
+        thumbnail_uploaded=thumb_ok,
+        thumbnail_error=thumb_error,
+    )
+
+
+@router.post(
+    "/{render_id}/share/youtube/mark",
+    response_model=RenderRead,
+    summary="Marca el render como publicado en YouTube sin volver a subirlo",
+)
+async def mark_render_youtube_published(
+    render_id: int,
+    payload: YouTubeMarkPublishedRequest,
+    session: DbSession,
+    service: YouTubeShareServiceDep,
+    user: CurrentUser,
+) -> RenderRead:
+    try:
+        render = await service.mark_published(
+            session,
+            render_id,
+            user_id=user.id,
+            watch_url=payload.watch_url,
+            video_id=payload.video_id,
+        )
+    except ToolError as exc:
+        detail = str(exc)
+        status = 404 if "no encontrad" in detail.lower() else 422
+        raise HTTPException(status_code=status, detail=detail) from exc
+    return _to_read(render)

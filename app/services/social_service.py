@@ -3,6 +3,7 @@
 import secrets
 import time
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from urllib.parse import quote
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -16,6 +17,7 @@ from app.services.youtube_oauth import YouTubeOAuthClient
 
 PROVIDER_YOUTUBE = "youtube"
 STATE_TTL_SEC = 600
+TOKEN_REFRESH_SKEW = timedelta(minutes=2)
 
 
 @dataclass(slots=True)
@@ -121,6 +123,38 @@ class SocialService:
 
         await self._repo.delete(session, account)
         return True
+
+    async def get_valid_access_token(self, session: AsyncSession, account: SocialAccount) -> str:
+        """Devuelve un access_token usable; refresca y persiste si está por vencer."""
+        if self._oauth is None or self._crypto is None:
+            raise ToolError("YouTube OAuth no está configurado")
+        if account.status == "revoked":
+            raise ToolError("La cuenta de YouTube está revocada; vuelve a conectarla en Redes")
+
+        access = self._crypto.decrypt(account.access_token_enc)
+        expires_at = account.token_expires_at
+        if expires_at is not None and expires_at.tzinfo is None:
+            expires_at = expires_at.replace(tzinfo=UTC)
+        still_valid = expires_at is not None and expires_at > datetime.now(UTC) + TOKEN_REFRESH_SKEW
+        if still_valid:
+            return access
+
+        refresh = self._crypto.decrypt(account.refresh_token_enc)
+        try:
+            tokens = await self._oauth.refresh_access_token(refresh)
+        except ToolError:
+            account.status = "expired"
+            await self._repo.save(session, account)
+            raise ToolError("El acceso a YouTube expiró; vuelve a conectar la cuenta en Redes") from None
+
+        account.access_token_enc = self._crypto.encrypt(tokens.access_token)
+        if tokens.refresh_token:
+            account.refresh_token_enc = self._crypto.encrypt(tokens.refresh_token)
+        account.token_expires_at = tokens.expires_at
+        account.scopes = tokens.scopes or account.scopes
+        account.status = "connected"
+        await self._repo.save(session, account)
+        return tokens.access_token
 
     def frontend_redirect(self, *, connected: str | None = None, error: str | None = None) -> str:
         base = self._settings.frontend_base_url.strip().rstrip("/") or "http://127.0.0.1:5173"

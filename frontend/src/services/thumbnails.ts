@@ -8,6 +8,7 @@ export interface GenerateThumbnailOptions {
   timestampSec: number
   removeBg: boolean
   showLogo: boolean
+  useFrameBg: boolean
   illustrationPosition: IllustrationPosition
   illustrationScalePct: number
   accentColor?: string
@@ -20,8 +21,10 @@ export function generateRenderThumbnail(options: GenerateThumbnailOptions): Prom
   form.append('template', options.template)
   form.append('headline', options.headline)
   form.append('timestamp_sec', String(options.timestampSec))
-  form.append('remove_bg', String(options.removeBg))
-  form.append('show_logo', String(options.showLogo))
+  // "1"/"0" evita ambigüedad de bool en FormData (p. ej. string "false" mal interpretado).
+  form.append('remove_bg', options.removeBg ? 'true' : 'false')
+  form.append('show_logo', options.showLogo ? 'true' : 'false')
+  form.append('use_frame_bg', options.useFrameBg ? 'true' : 'false')
   form.append('illustration_position', options.illustrationPosition)
   form.append('illustration_scale_pct', String(options.illustrationScalePct))
   if (options.accentColor) {

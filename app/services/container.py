@@ -6,6 +6,7 @@ from app.agent.mcp.client import MakeMyClipClient
 from app.agent.orchestrator.long_planner import OpenAILongFormPlanner
 from app.agent.orchestrator.planner import OpenAIClipPlanner
 from app.agent.orchestrator.thumbnail_planner import OpenAIThumbnailPlanner
+from app.agent.orchestrator.youtube_seo_planner import OpenAIYouTubeSeoPlanner
 from app.agent.tools.bg_remover import RembgRemover
 from app.agent.tools.ffmpeg import FFmpegRenderer
 from app.agent.tools.ytdlp import YtDlpDownloader
@@ -22,6 +23,8 @@ from app.services.social_service import SocialService
 from app.services.thumbnail_service import ThumbnailService
 from app.services.token_crypto import TokenCrypto
 from app.services.youtube_oauth import YouTubeOAuthClient
+from app.services.youtube_share_service import YouTubeShareService
+from app.services.youtube_upload import YouTubeUploader
 
 
 @lru_cache
@@ -111,3 +114,14 @@ def get_social_service() -> SocialService:
 @lru_cache
 def get_auth_service() -> AuthService:
     return AuthService(settings=get_settings())
+
+
+@lru_cache
+def get_youtube_share_service() -> YouTubeShareService:
+    settings = get_settings()
+    return YouTubeShareService(
+        social=get_social_service(),
+        seo_planner=OpenAIYouTubeSeoPlanner(api_key=settings.openai_api_key, model=settings.openai_model),
+        uploader=YouTubeUploader(),
+        object_storage=get_object_storage(),
+    )

@@ -12,9 +12,9 @@ SYSTEM_PROMPT = (
     "Recibes el título del video, las instrucciones del creador y opcionalmente los capítulos. "
     "Devuelve SOLO un objeto JSON con la forma "
     '{"suggestions": [string, string, string]} '
-    "con exactamente 3 opciones de titular MUY corto (2 a 5 palabras) en español y en mayúsculas, "
-    "envolviendo entre asteriscos la palabra o par de palabras que deben llevar bloque de color, "
-    "por ejemplo: 'LO *PRIMERO* QUE MIRO' o 'PHP *HACKEADO*'."
+    "con exactamente 3 opciones de titular MUY corto (2 a 5 palabras) en español, "
+    "envolviendo entre asteriscos la palabra o par de palabras que deben ir en amarillo o naranja, "
+    "por ejemplo: 'acaba de *salir*' o 'PROGRAMAR *SIN LENGUAJE*'."
 )
 
 

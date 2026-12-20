@@ -102,5 +102,10 @@ class RenderRead(BaseModel):
     created_at: datetime
     url: str
     kind: str = "clip"
+    platform: str | None = None
+    mode: str | None = None
     thumbnail_url: str | None = None
     thumbnail_config: dict[str, Any] | None = None
+    youtube_video_id: str | None = None
+    youtube_url: str | None = None
+    youtube_published_at: datetime | None = None

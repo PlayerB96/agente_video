@@ -26,6 +26,7 @@ export interface ThumbnailConfig {
   timestamp_sec: number
   remove_bg: boolean
   show_logo: boolean
+  use_frame_bg?: boolean
   illustration_position: IllustrationPosition
   illustration_scale_pct: number
   accent_color?: string
@@ -89,8 +90,13 @@ export interface RenderItem {
   created_at: string
   url: string
   kind: RenderKind
+  platform?: string | null
+  mode?: string | null
   thumbnail_url: string | null
   thumbnail_config: ThumbnailConfig | null
+  youtube_video_id?: string | null
+  youtube_url?: string | null
+  youtube_published_at?: string | null
 }
 
 export interface ActiveFlowItem {
